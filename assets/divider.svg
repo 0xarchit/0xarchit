@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="12" viewBox="0 0 800 12" role="img" aria-label="Ruled divider">
-  <line x1="0" y1="6" x2="800" y2="6" stroke="#d8d0bf" stroke-width="1"/>
-  <line x1="0" y1="6" x2="800" y2="6" stroke="#a9684d" stroke-width="1.5" stroke-dasharray="110 690">
-    <animate attributeName="stroke-dashoffset" from="110" to="-800" dur="6s" repeatCount="indefinite"/>
-  </line>
-</svg>

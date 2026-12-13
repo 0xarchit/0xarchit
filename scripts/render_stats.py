@@ -23,8 +23,8 @@ PALETTES = {
     'dark': dict(bg='#242421', ink='#f1e8d6', muted='#b6ad9d', rule='#514d45', accent='#d5ab78', faint='#34332e', white='#302e29', levels=['#34332e','#594837','#846246','#b08760','#d5ab78']),
 }
 API = 'https://api.github.com'
-QUERY = '''query($login: String!, $from: DateTime!, $to: DateTime!) {
-  user(login: $login) { contributionsCollection(from: $from, to: $to) {
+QUERY = '''query($from: DateTime!, $to: DateTime!) {
+  viewer { login contributionsCollection(from: $from, to: $to) {
     contributionCalendar { totalContributions weeks { contributionDays { date contributionCount weekday } } }
   } }
 }'''
@@ -50,26 +50,53 @@ def fetch_repos(login, token):
         result, headers = request(f'/users/{login}/repos?type=owner&per_page=100&page={page}', token)
         if not isinstance(result, list):
             raise ValueError('Expected a list of public repositories')
-        repos.extend(r for r in result if not r['private'] and r['owner']['login'].casefold() == urllib.parse.unquote(login).casefold())
+        repos.extend(r for r in result if is_public_repo(r) and r['owner']['login'].casefold() == urllib.parse.unquote(login).casefold())
         if 'rel="next"' not in headers.get('Link',''):
             break
         page += 1
     return user, repos
 
 
+def is_public_repo(repo):
+    return repo.get('private') is False and repo.get('visibility', 'public') == 'public'
+
+
 def active_projects(repos, login):
     if repos is None:
         return None
-    return [r for r in repos if not r['fork'] and not r['archived'] and not r['private'] and r['name'].casefold() != login.casefold()]
+    return [r for r in repos if not r['fork'] and not r['archived'] and is_public_repo(r) and r['name'].casefold() != login.casefold()]
 
 
 def fetch_calendar(login, token):
+    """Only fetch the authenticated owner's aggregate daily contribution counts."""
+    if not token:
+        raise ValueError('Set PROFILE_STATS_TOKEN to your personal GitHub token')
     now = dt.datetime.now(dt.timezone.utc)
     start = (now.date()-dt.timedelta(days=364)).isoformat()+'T00:00:00Z'
-    data, _ = request('/graphql', token, {'query': QUERY, 'variables': {'login':login, 'from':start, 'to':now.isoformat()}})
+    data, _ = request('/graphql', token, {'query': QUERY, 'variables': {'from':start, 'to':now.isoformat()}})
     if data.get('errors'):
         raise ValueError('GitHub GraphQL rejected the contribution calendar query')
-    return data['data']['user']['contributionsCollection']['contributionCalendar']
+    viewer = data['data']['viewer']
+    if viewer['login'].casefold() != login.casefold():
+        raise ValueError('Calendar token does not belong to the profile owner')
+    raw = viewer['contributionsCollection']['contributionCalendar']
+    # Allowlist numeric aggregates and dates only. Never pass through private metadata.
+    def count(n):
+        if type(n) is not int or n < 0:
+            raise ValueError('Invalid contribution count')
+        return n
+    weeks = []
+    for w in raw['weeks']:
+        days = []
+        for d in w['contributionDays']:
+            date = dt.date.fromisoformat(d['date'])
+            weekday = count(d['weekday'])
+            if weekday > 6:
+                raise ValueError('Invalid calendar weekday')
+            days.append(dict(date=date.isoformat(), contributionCount=count(d['contributionCount']), weekday=weekday))
+        weeks.append(dict(contributionDays=days))
+    # The API total already represents the calendar; do not add restricted counts again.
+    return dict(totalContributions=count(raw['totalContributions']), weeks=weeks)
 
 
 def fmt(n):
@@ -111,7 +138,7 @@ def overview(c,user,repos,login="0xarchit"):
     for d in ['M238 175H300V224H341','M238 275H300V224','M539 224H580V175H642','M580 224V275H642']:
         b+=wire(d)
     b+=f'<rect x="341" y="185" width="198" height="78" rx="5" fill="{c["bg"]}" stroke="{c["accent"]}"/>'+text(440,210,'PUBLIC PROFILE','mono muted',11,'middle')+text(440,240,login,'serif ink',27,'middle')+dot(c,341,224)+dot(c,539,224,-1)
-    for x,y,label,v in [(46,142,'PUBLIC REPOS',vals[0]),(46,242,'TOTAL STARS',vals[1]),(642,142,'FORKS RECEIVED',vals[2]),(642,242,'FOLLOWERS',vals[3])]:
+    for x,y,label,v in [(46,142,'PUBLIC REPOS',vals[0]),(46,242,'STARS RECEIVED',vals[1]),(642,142,'FORKS RECEIVED',vals[2]),(642,242,'FOLLOWERS',vals[3])]:
         b+=node(c,x,y,label,v,w=192)
     b+=text(34,346,'All owned public repositories, including forks, archives and the profile repository.' if known else 'Awaiting the first successful workflow run; no sample values shown.','mono muted',10)
     return shell(c,394,'02','The workbench','A live inventory of open-source work.',b,'All owned public repositories, stars, forks and profile followers: '+', '.join(map(str,vals)))
@@ -121,7 +148,7 @@ def activity(c,cal):
     b=f'<rect x="33" y="126" width="814" height="170" rx="4" fill="{c["white"]}" stroke="{c["rule"]}"/>'
     if not cal:
         b+=text(440,192,'Awaiting contribution data','serif ink',25,'middle')+text(440,219,'The workflow will populate this calendar.','mono muted',11,'middle')
-        return shell(c,365,'07','Activity ledger','Rolling 365 days / GitHub contribution calendar.',b,'Contribution calendar pending its first successful API refresh.')
+        return shell(c,365,'07','Activity ledger','Rolling 365 days / public + accessible private contributions.',b,'Contribution calendar pending its first successful API refresh.')
     weeks=cal['weeks']; days=[d for w in weeks for d in w['contributionDays']]
     maxcount=max((d['contributionCount'] for d in days),default=0)
     x0=76; y0=166; step=14; lastmonth=None; lastlabel=-10
@@ -140,7 +167,7 @@ def activity(c,cal):
     b+=text(34,318,f'{fmt(cal["totalContributions"])} contributions','serif ink',20)+text(588,316,'LESS','mono muted',9)
     for i,color in enumerate(c['levels']): b+=f'<rect x="{626+i*18}" y="305" width="13" height="13" rx="2" fill="{color}"/>'
     b+=text(722,316,'MORE','mono muted',9)
-    return shell(c,365,'07','Activity ledger','Rolling 365 days / GitHub contribution calendar.',b,f'{cal["totalContributions"]} contributions in the rolling 365-day calendar; squares show daily counts.')
+    return shell(c,365,'07','Activity ledger','Rolling 365 days / public + accessible private contributions.',b,f'{cal["totalContributions"]} contributions in the rolling 365-day calendar, including accessible private activity; squares show daily counts only.')
 
 
 def repo_map(c,repos,login="0xarchit"):
@@ -178,46 +205,56 @@ def timestamp(s):
 
 
 def commit_history(login, repos, token, now=None):
-    """Collect linked-account authors' recent default-branch commits, not bot pushes."""
+    """Search indexed public default-branch commits across all owners.
+
+    Only the linked author is accepted; never render private repository data.
+    The repository argument is retained for compatibility with earlier callers.
+    """
     now = now or dt.datetime.now(dt.timezone.utc)
     since = now - dt.timedelta(days=90)
-    candidates = [r for r in repos if r.get('pushed_at') and timestamp(r['pushed_at']) >= since]
-    def fetch(r):
-        owner = urllib.parse.quote(login, safe='')
-        name = urllib.parse.quote(r['name'], safe='')
-        found = []
-        page = 1
-        while True:
-            query = urllib.parse.urlencode({'author':login, 'since':since.isoformat(), 'per_page':100, 'sha':r['default_branch'], 'page':page})
-            try:
-                raw, headers = request(f'/repos/{owner}/{name}/commits?{query}', token)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 409:
-                    return []
-                raise
-            if not isinstance(raw, list):
-                raise ValueError('Expected commit list')
-            for item in raw:
-                if (item.get('author') or {}).get('login', '').casefold() != login.casefold():
-                    continue
-                date = item['commit']['author']['date']
-                if not since <= timestamp(date) <= now:
-                    continue
-                found.append(dict(repo=r['name'], sha=item['sha'], date=date, message=item['commit']['message'], language=r.get('language')))
-            if 'rel="next"' not in headers.get('Link',''):
-                break
-            page+=1
-        return found
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        rows = [c for batch in pool.map(fetch, candidates) for c in batch]
-    return sorted(rows, key=lambda c:(timestamp(c['date']),c['repo'],c['sha']), reverse=True)
+    qualifier = f'author:{login} is:public author-date:>={since.date().isoformat()}'
+    found = []
+    seen = set()
+    for page in range(1, 11):
+        query = urllib.parse.urlencode(dict(q=qualifier, sort='author-date', order='desc', per_page=100, page=page))
+        raw, headers = request('/search/commits?'+query, token)
+        if not isinstance(raw, dict) or not isinstance(raw.get('items'), list):
+            raise ValueError('Expected GitHub commit search results')
+        if raw.get('incomplete_results'):
+            raise ValueError('GitHub commit search returned incomplete results')
+        for item in raw['items']:
+            if (item.get('author') or {}).get('login', '').casefold() != login.casefold():
+                continue
+            repo = item.get('repository') or {}
+            full = repo.get('full_name', '')
+            if not is_public_repo(repo) or not full or '/' not in full:
+                continue
+            if full.casefold() == f'{login}/{login}'.casefold():
+                continue
+            date = item['commit']['author']['date']
+            if not since <= timestamp(date) <= now:
+                continue
+            key = (full.casefold(), item['sha'])
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(dict(repo=full, sha=item['sha'], date=date, message=item['commit']['message'], language=repo.get('language')))
+        # Results are ordered by author date; only the newest 5 distinct projects
+        # and 7 unique commits are needed for the notebook.
+        if len({c['repo'].casefold() for c in found}) >= 5 and len({c['sha'] for c in found}) >= 7:
+            break
+        if 'rel="next"' not in headers.get('Link', ''):
+            break
+        if page == 10:
+            print('::warning::Commit search reached GitHub’s 1,000-result cap.', file=sys.stderr)
+    return sorted(found, key=lambda c:(timestamp(c['date']),c['repo'],c['sha']), reverse=True)
 
 
 def recent_projects(commits):
     seen=set(); rows=[]
     for c in sorted(commits, key=lambda c:(timestamp(c['date']),c['repo'],c['sha']), reverse=True):
-        if c['repo'] not in seen:
-            seen.add(c['repo']); rows.append(c)
+        if c['repo'].casefold() not in seen:
+            seen.add(c['repo'].casefold()); rows.append(c)
     return rows[:5]
 
 
@@ -255,9 +292,9 @@ def work_radar(c, commits,login="0xarchit"):
             y=142+i*54
             b+=wire(f'M185 271H219V{y+22}H264')+dot(c,240,y+22,-i*.7)
             b+=f'<rect x="264" y="{y}" width="565" height="44" rx="3" fill="{c["white"]}" stroke="{c["rule"]}"/>'
-            b+=text(277,y+16,short(r['repo'],28),'mono ink',12)+text(815,y+16,stamp(r['date']),'mono accent',11,'end')
+            b+=text(277,y+16,short(r['repo'],48),'mono ink',12)+text(815,y+16,stamp(r['date']),'mono accent',11,'end')
             b+=text(277,y+34,summary(r['message'],63),'mono muted',10)
-    b+=text(34,449,'Latest linked-author default-branch commit per project / rolling 90 days / UTC.','mono muted',10)
+    b+=text(34,449,'Public repos across owners / indexed default-branch commits / 90 days / UTC.','mono muted',10)
     return shell(c,497,'04','Work in motion','Projects ranked by latest authored commit.',b,'Five projects ranked by the latest commit authored by the profile owner.')
 
 
@@ -270,10 +307,10 @@ def commit_journal(c, commits):
         b+=wire(f'M64 153V{153+(len(rows)-1)*43}')
         for i,r in enumerate(rows):
             y=153+i*43
-            b+=dot(c,64,y,-i*.45)+text(85,y-1,short(r['repo'],32),'mono accent',11)+text(831,y-1,stamp(r['date'])+' / '+r['sha'][:7],'mono muted',10,'end')
+            b+=dot(c,64,y,-i*.45)+text(85,y-1,short(r['repo'],58),'mono accent',11)+text(831,y-1,stamp(r['date'])+' / '+r['sha'][:7],'mono muted',10,'end')
             b+=text(85,y+15,summary(r['message'],90),'mono ink',12)
             if i<len(rows)-1: b+=f'<path d="M85 {y+23}H831" stroke="{c["rule"]}" stroke-dasharray="2 5"/>'
-    b+=text(34,479,'Owned public projects / author timestamps / duplicates removed / UTC.','mono muted',10)
+    b+=text(34,479,'Public projects across owners / author timestamps / unique SHAs / UTC.','mono muted',10)
     return shell(c,527,'05','Commit journal','The latest entries from the engineering workbench.',b,'Up to seven recent public commits authored by the profile owner.')
 
 
@@ -313,9 +350,12 @@ def profile_cover(c, user, login):
 
 
 def adaptive_colors(body):
+    # Convert SVG presentation attributes into CSS declarations for browser theme selection.
+    # One copy of the geometry, one SVG file, no separate theme-specific images.
     p=PALETTES['light']
     mapping={p[k]:k for k in ('bg','ink','muted','rule','accent','faint','white')}
     for i,color in enumerate(p['levels']): mapping[color]=f'level{i}'
+    # Only replace literal presentation attributes, never user-supplied text.
     return re.sub(r"<[^>]+>", lambda tag: re.sub(r'\b(fill|stroke)="(#[0-9a-fA-F]{6})"',lambda m: f'{m[1]}="var(--{mapping[m[2]]})"' if m[2] in mapping else m[0],tag[0]),body)
 
 
@@ -377,8 +417,13 @@ def notebook(figures,login):
 <g fill="var(--bg)" stroke="var(--muted)"><circle cx="552" cy="41" r="5"/><circle cx="687" cy="41" r="5"/><circle cx="822" cy="41" r="5"/></g><circle class="footer-signal" cx="574" cy="41" r="4.5" fill="var(--accent)"/>
 {text(552,62,'learn','mono muted',10,'middle')}{text(687,62,'build','mono muted',10,'middle')}{text(822,62,'refine','mono muted',10,'middle')}
 <path d="M32 75H848" stroke="var(--rule)"/>
-{text(34,94,'DATA REFRESH / EVERY 6 HOURS','mono muted',10)}{text(846,94,'PUBLIC GITHUB DATA / UTC','mono muted',10,'end')}
+{text(34,94,'DATA REFRESH / EVERY 6 HOURS','mono muted',10)}{text(846,94,'PUBLIC DATA + AGGREGATE ACTIVITY / UTC','mono muted',10,'end')}
 </g></svg>'''
+
+
+def error_label(exc):
+    # Log status only, never a token, response body or sensitive commit message.
+    return f'HTTP {exc.code}' if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
 
 
 def main():
@@ -390,30 +435,40 @@ def main():
     elif a.fixture:
         data=json.loads(a.fixture.read_text());user,repos,cal=data['user'],data['repos'],data['calendar'];commits=data.get('commits',[])
     else:
-        token=os.getenv('GH_TOKEN');user,repos=fetch_repos(a.login,token)
-        try: cal=fetch_calendar(a.login,os.getenv('PROFILE_STATS_TOKEN') or token)
+        # Private-access PAT is used exclusively for aggregate calendar reads.
+        public_token=os.getenv('PROFILE_PUBLIC_TOKEN') or os.getenv('GH_TOKEN')
+        calendar_token=os.getenv('PROFILE_STATS_TOKEN') or os.getenv('GH_TOKEN')
+        user,repos=fetch_repos(a.login,public_token)
+        try: cal=fetch_calendar(a.login,calendar_token)
         except (urllib.error.URLError,ValueError,KeyError,TypeError) as exc:
-            print(f'::warning::Contribution calendar refresh failed ({type(exc).__name__}); retaining previous section.',file=sys.stderr);calendar_ok=False
-        try: commits=commit_history(a.login,active_projects(repos,a.login),token)
+            print(f'::warning::Contribution calendar refresh failed ({error_label(exc)}); retaining previous section.',file=sys.stderr);calendar_ok=False
+        try: commits=commit_history(a.login,repos,public_token)
         except (urllib.error.URLError,ValueError,KeyError,TypeError) as exc:
-            print(f'::warning::Commit refresh failed ({type(exc).__name__}); retaining previous sections.',file=sys.stderr);commits_ok=False
+            print(f'::warning::Commit refresh failed ({error_label(exc)}); hiding commit sections until the next successful refresh.',file=sys.stderr);commits_ok=False
     c=PALETTES['light']
+    if repos is not None:
+        repos=[r for r in repos if is_public_repo(r)]
     projects=active_projects(repos,a.login)
     figures=[profile_cover(c,user,a.login),overview(c,user,repos,a.login),repo_map(c,projects,a.login),work_radar(c,commits,a.login),commit_journal(c,commits),fresh_radar(c,projects),activity(c,cal)]
     for f in figures:
-        if (f['number'] in ('04','05') and not commits_ok) or (f['number']=='07' and not calendar_ok):
+        if f['number']=='07' and not calendar_ok:
             prior=old_body(previous,f['number'])
             if prior:
                 f['body']=prior
                 f['subtitle']='Last successful snapshot / current API refresh unavailable.'
                 f['desc']='Last successful snapshot retained after an API failure.'
+    if not commits_ok:
+        for f in figures:
+            if f['number'] in ('04','05'):
+                f['subtitle']='Public commit refresh unavailable / details hidden.'
     write(a.output,'profile.svg',notebook(figures,a.login))
     if readme:
         readme.parent.mkdir(parents=True,exist_ok=True)
         base='https://github.com/'+urllib.parse.quote(a.login,safe='')
-        result=f'<a href="{base}?tab=repositories"><img src="./assets/notebook/profile.svg" width="100%" alt="{html.escape(a.login,quote=True)} — animated developer notebook with GitHub project and activity statistics"></a>\n'
+        result=f'<!-- Generated by scripts/render_stats.py -->\n<a href="{base}?tab=repositories"><img src="https://raw.githubusercontent.com/{urllib.parse.quote(a.login,safe="")}/{urllib.parse.quote(a.login,safe="")}/notebook-output/assets/notebook/profile.svg" width="100%" alt="{html.escape(a.login,quote=True)} — animated developer notebook with GitHub project and activity statistics"></a>\n'
         if not readme.exists() or readme.read_text(encoding='utf-8')!=result:
             tmp=readme.with_suffix('.tmp');tmp.write_text(result,encoding='utf-8');tmp.replace(readme)
+    # Remove only the known generated v1-v3 files; never unrelated assets.
     for old in a.output.glob('*.svg'):
         if re.fullmatch(r'(?:cover|metrics|atlas|work|journal|fresh|activity|footer|link-(?:stars|work|journal|fresh)-\d{2})-(?:light|dark)\.svg',old.name): old.unlink()
 

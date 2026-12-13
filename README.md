@@ -1,1 +1,1 @@
-<a href="https://github.com/0xarchit?tab=repositories"><img src="./assets/notebook/profile.svg" width="100%" alt="0xarchit — animated developer notebook with GitHub project and activity statistics"></a>
+<a href="https://github.com/0xarchit?tab=repositories"><img src="https://raw.githubusercontent.com/0xarchit/0xarchit/notebook-output/assets/notebook/profile.svg" width="100%" alt="0xarchit — animated developer notebook with GitHub project and activity statistics"></a>

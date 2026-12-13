@@ -1,13 +1,13 @@
 name: Refresh notebook statistics
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: '17 */6 * * *'
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - "scripts/render_stats.py"
-      - ".github/workflows/notebook-stats.yml"
+      - 'scripts/render_stats.py'
+      - '.github/workflows/notebook-stats.yml'
 permissions:
   contents: write
 concurrency:
@@ -22,16 +22,37 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+      - name: Prepare generated output branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/notebook-output"
+          if git ls-remote --exit-code --heads origin refs/heads/notebook-output >/dev/null; then
+            git fetch --no-tags origin refs/heads/notebook-output:refs/remotes/origin/notebook-output
+            git worktree add --detach "$dest" refs/remotes/origin/notebook-output
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            git worktree add --detach "$dest" HEAD
+            git -C "$dest" switch --orphan notebook-output
+            # Seed from the old main-branch SVG to retain previous API snapshots.
+            if [ -f assets/notebook/profile.svg ]; then
+              mkdir -p "$dest/assets/notebook"
+              cp assets/notebook/profile.svg "$dest/assets/notebook/profile.svg"
+            fi
+          fi
       - name: Render public statistics
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILE_STATS_TOKEN: ${{ secrets.PROFILE_STATS_TOKEN }}
           PROFILE_LOGIN: ${{ github.repository_owner }}
-        run: python3 scripts/render_stats.py
-      - name: Commit generated notebook only when changed
+        run: python3 scripts/render_stats.py --output "$RUNNER_TEMP/notebook-output/assets/notebook"
+      - name: Publish generated SVG only
         shell: bash
         run: |
-          git add -A -- README.md assets/notebook/
+          set -euo pipefail
+          cd "$RUNNER_TEMP/notebook-output"
+          git add -- assets/notebook/profile.svg
           if git diff --cached --quiet; then
             echo 'No data changes.'
             exit 0
@@ -39,5 +60,4 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m 'chore: refresh notebook statistics'
-          git pull --rebase origin "$GITHUB_REF_NAME"
-          git push origin HEAD:"$GITHUB_REF_NAME"
+          git push origin HEAD:refs/heads/notebook-output
