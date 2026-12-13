@@ -4,6 +4,7 @@ import argparse
 import collections
 import concurrent.futures
 import html
+from html.parser import HTMLParser
 import textwrap
 import re
 import datetime as dt
@@ -23,11 +24,13 @@ PALETTES = {
     'dark': dict(bg='#242421', ink='#f1e8d6', muted='#b6ad9d', rule='#514d45', accent='#d5ab78', faint='#34332e', white='#302e29', levels=['#34332e','#594837','#846246','#b08760','#d5ab78']),
 }
 API = 'https://api.github.com'
-QUERY = '''query($from: DateTime!, $to: DateTime!) {
-  viewer { login contributionsCollection(from: $from, to: $to) {
-    contributionCalendar { totalContributions weeks { contributionDays { date contributionCount weekday } } }
+# Match Platane/snk@v3: named user and GitHub's default last-year window.
+QUERY = """query($login: String!) {
+  user(login: $login) { login contributionsCollection {
+    contributionCalendar { totalContributions weeks { contributionDays { date contributionCount contributionLevel weekday } } }
   } }
-}'''
+}"""
+LEVELS = {'NONE':0, 'FIRST_QUARTILE':1, 'SECOND_QUARTILE':2, 'THIRD_QUARTILE':3, 'FOURTH_QUARTILE':4}
 
 
 def request(path, token, data=None):
@@ -67,36 +70,153 @@ def active_projects(repos, login):
     return [r for r in repos if not r['fork'] and not r['archived'] and is_public_repo(r) and r['name'].casefold() != login.casefold()]
 
 
-def fetch_calendar(login, token):
-    """Only fetch the authenticated owner's aggregate daily contribution counts."""
-    if not token:
-        raise ValueError('Set PROFILE_STATS_TOKEN to your personal GitHub token')
-    now = dt.datetime.now(dt.timezone.utc)
-    start = (now.date()-dt.timedelta(days=364)).isoformat()+'T00:00:00Z'
-    data, _ = request('/graphql', token, {'query': QUERY, 'variables': {'from':start, 'to':now.isoformat()}})
-    if data.get('errors'):
-        raise ValueError('GitHub GraphQL rejected the contribution calendar query')
-    viewer = data['data']['viewer']
-    if viewer['login'].casefold() != login.casefold():
-        raise ValueError('Calendar token does not belong to the profile owner')
-    raw = viewer['contributionsCollection']['contributionCalendar']
-    # Allowlist numeric aggregates and dates only. Never pass through private metadata.
-    def count(n):
-        if type(n) is not int or n < 0:
-            raise ValueError('Invalid contribution count')
-        return n
+def checked_count(n):
+    if type(n) is not int or n < 0:
+        raise ValueError('Invalid contribution count')
+    return n
+
+
+def normalize_calendar(days, total=None):
+    """Only allow dates, numeric counts and levels through to the renderer."""
+    by_date = {}
+    for d in days:
+        date = dt.date.fromisoformat(d['date'])
+        n = checked_count(d['contributionCount'])
+        level = d.get('level')
+        if level is not None and (type(level) is not int or not 0 <= level <= 4):
+            raise ValueError('Invalid contribution level')
+        if date in by_date:
+            raise ValueError('Duplicate calendar date')
+        by_date[date] = dict(date=date.isoformat(), contributionCount=n,
+                            weekday=(date.weekday()+1)%7, level=level)
+    dates = sorted(by_date)
+    # A partial, future-dated or stale page must not silently replace a full calendar.
+    today = dt.datetime.now(dt.timezone.utc).date()
+    if not 364 <= len(dates) <= 367 or abs((dates[-1]-today).days) > 1:
+        raise ValueError('Incomplete or stale last-year calendar')
+    if (dates[-1]-dates[0]).days+1 != len(dates):
+        raise ValueError('Calendar contains missing days')
+    summed = sum(d['contributionCount'] for d in by_date.values())
+    if total is not None and checked_count(total) != summed:
+        raise ValueError('Calendar total does not match its daily counts')
     weeks = []
-    for w in raw['weeks']:
-        days = []
-        for d in w['contributionDays']:
-            date = dt.date.fromisoformat(d['date'])
-            weekday = count(d['weekday'])
-            if weekday > 6:
-                raise ValueError('Invalid calendar weekday')
-            days.append(dict(date=date.isoformat(), contributionCount=count(d['contributionCount']), weekday=weekday))
-        weeks.append(dict(contributionDays=days))
-    # The API total already represents the calendar; do not add restricted counts again.
-    return dict(totalContributions=count(raw['totalContributions']), weeks=weeks)
+    for date in dates:
+        day = by_date[date]
+        if not weeks or day['weekday'] == 0:
+            weeks.append(dict(contributionDays=[]))
+        weeks[-1]['contributionDays'].append(day)
+    if len(weeks) > 54:
+        raise ValueError('Calendar exceeds the renderer width')
+    return dict(totalContributions=summed, weeks=weeks)
+
+
+def fetch_graphql_calendar(login, token, require_owner=False):
+    if not token:
+        raise ValueError('Missing calendar token')
+    query = QUERY
+    if require_owner:
+        query = query.replace('user(login: $login)', 'viewer { login } user(login: $login)', 1)
+    data, _ = request('/graphql', token, {'query':query, 'variables':{'login':login}})
+    if data.get('errors'):
+        raise ValueError('GraphQL calendar rejected')
+    payload = data['data']
+    if require_owner and payload['viewer']['login'].casefold() != login.casefold():
+        raise ValueError('Calendar PAT does not belong to the profile owner')
+    user = payload['user']
+    if user['login'].casefold() != login.casefold():
+        raise ValueError('Unexpected calendar user')
+    raw = user['contributionsCollection']['contributionCalendar']
+    days = [dict(date=d['date'], contributionCount=d['contributionCount'],
+                 level=LEVELS[d['contributionLevel']])
+            for w in raw['weeks'] for d in w['contributionDays']]
+    return normalize_calendar(days, raw['totalContributions'])
+
+
+class ContributionHTML(HTMLParser):
+    """Read public contribution cells and tooltips only; never parse repository details."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.cells = []
+        self.tips = {}
+        self.tip_id = None
+        self.tip_text = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag in ('td','rect') and a.get('data-date') and a.get('data-level') is not None:
+            self.cells.append({k:a.get(k) for k in ('data-date','data-level','data-count','id','aria-label','title')})
+        if tag == 'tool-tip' and a.get('for'):
+            self.tip_id = a['for']; self.tip_text = []
+
+    def handle_data(self, data):
+        if self.tip_id is not None:
+            self.tip_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == 'tool-tip' and self.tip_id is not None:
+            self.tips[self.tip_id] = ' '.join(self.tip_text)
+            self.tip_id = None; self.tip_text = []
+
+
+def parse_public_calendar(document):
+    parser = ContributionHTML(); parser.feed(document); parser.close()
+    days = []
+    for a in parser.cells:
+        n = a['data-count']
+        if n is not None and re.fullmatch(r'\d+', n):
+            count = int(n)
+        else:
+            label = ' '.join(filter(None, (a['aria-label'], a['title'], parser.tips.get(a['id']))))
+            m = re.search(r'(?<![\w,])([0-9][0-9,]*|No)\s+contributions?\b', label, re.I)
+            if not m:
+                raise ValueError('Public calendar missing exact daily count')
+            count = 0 if m[1].lower() == 'no' else int(m[1].replace(',',''))
+        days.append(dict(date=a['data-date'], contributionCount=count, level=int(a['data-level'])))
+    return normalize_calendar(days)
+
+
+def fetch_public_calendar(login):
+    # No Authorization or cookies: only the same anonymized data a visitor sees.
+    url = 'https://github.com/users/'+urllib.parse.quote(login,safe='')+'/contributions'
+    req = urllib.request.Request(url, headers={'User-Agent':'paper-notebook-stats','Accept':'text/html','Accept-Language':'en-US,en;q=0.9'})
+    with urllib.request.urlopen(req, timeout=35) as response:
+        document = response.read(4_000_001)
+    if len(document)>4_000_000:
+        raise ValueError('Unexpected calendar response size')
+    return parse_public_calendar(document.decode('utf-8'))
+
+
+def calendar_dates(cal):
+    return tuple(d['date'] for w in cal['weeks'] for d in w['contributionDays'])
+
+
+def fetch_calendar(login, token, action_token=None):
+    """Compare complete snapshots. Never add private totals or merge daily maxima."""
+    sources = [('public profile', lambda: fetch_public_calendar(login))]
+    if action_token:
+        sources.append(('GH_TOKEN GraphQL (snake query)', lambda: fetch_graphql_calendar(login, action_token)))
+    if token and token != action_token:
+        sources.append(('personal GraphQL (snake query)', lambda: fetch_graphql_calendar(login, token, require_owner=True)))
+    valid = []
+    for name, fetch in sources:
+        try:
+            cal = fetch()
+            valid.append((name, cal))
+            print(f'Calendar [{name}]: {cal["totalContributions"]:,} contributions', file=sys.stderr)
+        except (urllib.error.URLError, ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+            print(f'Calendar [{name}] unavailable ({error_label(exc)})', file=sys.stderr)
+    if not valid:
+        raise ValueError('No complete contribution calendar available')
+    # Anchor to the public calendar when available; otherwise use the newest complete window.
+    baseline = next((item for item in valid if item[0]=='public profile'), None)
+    if baseline is None:
+        baseline = max(valid, key=lambda item: calendar_dates(item[1])[-1])
+    comparable = [item for item in valid if calendar_dates(item[1]) == calendar_dates(baseline[1])]
+    if len(comparable) != len(valid):
+        print('Calendar windows differ; comparing identical dates only.', file=sys.stderr)
+    name, selected = max(comparable, key=lambda item: item[1]['totalContributions'])
+    print(f'Calendar selected: {name} ({selected["totalContributions"]:,})', file=sys.stderr)
+    return selected
 
 
 def fmt(n):
@@ -154,7 +274,8 @@ def activity(c,cal):
     x0=76; y0=166; step=14; lastmonth=None; lastlabel=-10
     for i,week in enumerate(weeks):
         for d in week['contributionDays']:
-            date=dt.date.fromisoformat(d['date']); n=d['contributionCount']; level=0 if n==0 else min(4,1+int(3*math.sqrt(n/max(1,maxcount))))
+            date=dt.date.fromisoformat(d['date']); n=d['contributionCount']; level=d.get('level')
+            if level is None: level=0 if n==0 else min(4,1+int(3*math.sqrt(n/max(1,maxcount))))
             x=x0+i*step;y=y0+d['weekday']*step
             b+=f'<rect x="{x}" y="{y}" width="11" height="11" rx="2" fill="{c["levels"][level]}"><title>{date.isoformat()}: {n} contributions</title></rect>'
             month=(date.year,date.month)
@@ -437,9 +558,9 @@ def main():
     else:
         # Private-access PAT is used exclusively for aggregate calendar reads.
         public_token=os.getenv('PROFILE_PUBLIC_TOKEN') or os.getenv('GH_TOKEN')
-        calendar_token=os.getenv('PROFILE_STATS_TOKEN') or os.getenv('GH_TOKEN')
+        calendar_token=os.getenv('PROFILE_STATS_TOKEN')
         user,repos=fetch_repos(a.login,public_token)
-        try: cal=fetch_calendar(a.login,calendar_token)
+        try: cal=fetch_calendar(a.login,calendar_token,os.getenv('GH_TOKEN'))
         except (urllib.error.URLError,ValueError,KeyError,TypeError) as exc:
             print(f'::warning::Contribution calendar refresh failed ({error_label(exc)}); retaining previous section.',file=sys.stderr);calendar_ok=False
         try: commits=commit_history(a.login,repos,public_token)
