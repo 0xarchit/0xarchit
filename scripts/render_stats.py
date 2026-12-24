@@ -31,6 +31,12 @@ QUERY = """query($login: String!) {
   } }
 }"""
 LEVELS = {'NONE':0, 'FIRST_QUARTILE':1, 'SECOND_QUARTILE':2, 'THIRD_QUARTILE':3, 'FOURTH_QUARTILE':4}
+CALENDAR_DAYS = 365
+MAX_SOURCE_DAYS = 373  # A leap-year range including both endpoints, plus up to six leading days.
+
+
+class CalendarError(ValueError):
+    """Calendar failure with a diagnostic safe to print in workflow logs."""
 
 
 def request(path, token, data=None):
@@ -72,7 +78,7 @@ def active_projects(repos, login):
 
 def checked_count(n):
     if type(n) is not int or n < 0:
-        raise ValueError('Invalid contribution count')
+        raise CalendarError('Invalid contribution count')
     return n
 
 
@@ -84,47 +90,50 @@ def normalize_calendar(days, total=None):
         n = checked_count(d['contributionCount'])
         level = d.get('level')
         if level is not None and (type(level) is not int or not 0 <= level <= 4):
-            raise ValueError('Invalid contribution level')
+            raise CalendarError('Invalid contribution level')
         if date in by_date:
-            raise ValueError('Duplicate calendar date')
+            raise CalendarError('Duplicate calendar date')
         by_date[date] = dict(date=date.isoformat(), contributionCount=n,
                             weekday=(date.weekday()+1)%7, level=level)
     dates = sorted(by_date)
-    # A partial, future-dated or stale page must not silently replace a full calendar.
     today = dt.datetime.now(dt.timezone.utc).date()
-    if not 364 <= len(dates) <= 367 or abs((dates[-1]-today).days) > 1:
-        raise ValueError('Incomplete or stale last-year calendar')
+    if not CALENDAR_DAYS <= len(dates) <= MAX_SOURCE_DAYS:
+        raise CalendarError(f'Unexpected calendar length: {len(dates)} days')
+    if abs((dates[-1]-today).days) > 1:
+        raise CalendarError(f'Calendar ends on {dates[-1]}, outside the freshness window for {today} UTC')
     if (dates[-1]-dates[0]).days+1 != len(dates):
-        raise ValueError('Calendar contains missing days')
+        raise CalendarError('Calendar contains missing days')
     summed = sum(d['contributionCount'] for d in by_date.values())
     if total is not None and checked_count(total) != summed:
-        raise ValueError('Calendar total does not match its daily counts')
+        raise CalendarError('Calendar total does not match its daily counts')
+
+    # The public grid can start on a Sunday before the rolling window.
+    # Compare and render the same 365-day window across sources.
+    dates = dates[-CALENDAR_DAYS:]
     weeks = []
     for date in dates:
         day = by_date[date]
         if not weeks or day['weekday'] == 0:
             weeks.append(dict(contributionDays=[]))
         weeks[-1]['contributionDays'].append(day)
-    if len(weeks) > 54:
-        raise ValueError('Calendar exceeds the renderer width')
-    return dict(totalContributions=summed, weeks=weeks)
+    return dict(totalContributions=sum(by_date[date]['contributionCount'] for date in dates), weeks=weeks)
 
 
 def fetch_graphql_calendar(login, token, require_owner=False):
     if not token:
-        raise ValueError('Missing calendar token')
+        raise CalendarError('Missing calendar token')
     query = QUERY
     if require_owner:
         query = query.replace('user(login: $login)', 'viewer { login } user(login: $login)', 1)
     data, _ = request('/graphql', token, {'query':query, 'variables':{'login':login}})
     if data.get('errors'):
-        raise ValueError('GraphQL calendar rejected')
+        raise CalendarError('GraphQL returned errors for the calendar query')
     payload = data['data']
     if require_owner and payload['viewer']['login'].casefold() != login.casefold():
-        raise ValueError('Calendar PAT does not belong to the profile owner')
+        raise CalendarError('Calendar PAT does not belong to the profile owner')
     user = payload['user']
     if user['login'].casefold() != login.casefold():
-        raise ValueError('Unexpected calendar user')
+        raise CalendarError('Unexpected calendar user')
     raw = user['contributionsCollection']['contributionCalendar']
     days = [dict(date=d['date'], contributionCount=d['contributionCount'],
                  level=LEVELS[d['contributionLevel']])
@@ -169,7 +178,7 @@ def parse_public_calendar(document):
             label = ' '.join(filter(None, (a['aria-label'], a['title'], parser.tips.get(a['id']))))
             m = re.search(r'(?<![\w,])([0-9][0-9,]*|No)\s+contributions?\b', label, re.I)
             if not m:
-                raise ValueError('Public calendar missing exact daily count')
+                raise CalendarError('Public calendar missing exact daily count')
             count = 0 if m[1].lower() == 'no' else int(m[1].replace(',',''))
         days.append(dict(date=a['data-date'], contributionCount=count, level=int(a['data-level'])))
     return normalize_calendar(days)
@@ -182,7 +191,7 @@ def fetch_public_calendar(login):
     with urllib.request.urlopen(req, timeout=35) as response:
         document = response.read(4_000_001)
     if len(document)>4_000_000:
-        raise ValueError('Unexpected calendar response size')
+        raise CalendarError('Unexpected calendar response size')
     return parse_public_calendar(document.decode('utf-8'))
 
 
@@ -204,7 +213,8 @@ def fetch_calendar(login, token, action_token=None):
             valid.append((name, cal))
             print(f'Calendar [{name}]: {cal["totalContributions"]:,} contributions', file=sys.stderr)
         except (urllib.error.URLError, ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
-            print(f'Calendar [{name}] unavailable ({error_label(exc)})', file=sys.stderr)
+            reason = str(exc) if isinstance(exc, CalendarError) else error_label(exc)
+            print(f'Calendar [{name}] unavailable ({reason})', file=sys.stderr)
     if not valid:
         raise ValueError('No complete contribution calendar available')
     # Anchor to the public calendar when available; otherwise use the newest complete window.
@@ -521,7 +531,7 @@ def notebook(figures,login):
 .wire{{fill:none;stroke:var(--rule);stroke-width:1.4}}.flow{{fill:none;stroke:var(--accent);stroke-width:1.5;stroke-dasharray:5 8;animation:flow 4s linear infinite;opacity:.85}}
 .pulse{{transform-box:fill-box;transform-origin:center;animation:pulse 3.8s ease-in-out infinite}}.sweep{{animation:sweep 9s ease-in-out infinite}}.barflow{{fill:none;stroke:var(--white);stroke-width:1;stroke-dasharray:3 12;animation:flow 5s linear infinite;opacity:.8}}
 @keyframes flow{{to{{stroke-dashoffset:-52}}}}@keyframes pulse{{0%,100%{{opacity:.5;transform:scale(.8)}}50%{{opacity:1;transform:scale(1.25)}}}}@keyframes sweep{{0%,100%{{transform:translateX(0);opacity:.4}}50%{{transform:translateX(650px);opacity:.9}}}}
-.footer-signal{{animation:travel 6s ease-in-out infinite}}@keyframes travel{{0%,100%{{transform:translateX(0)}}50%{{transform:translateX(224px)}}}}
+.footer-signal{{animation:travel 6s ease-in-out infinite}}@keyframes travel{{0%,100%{{transform:translateX(0)}}50%{{transform:translateX(270px)}}}}
 @media(prefers-reduced-motion:reduce){{.flow,.pulse,.sweep,.barflow,.footer-signal{{animation:none}}}}
 </style>
 <defs><pattern id="paper" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="2" cy="3" r=".55" fill="var(--rule)" opacity=".43"/><circle cx="9" cy="10" r=".42" fill="var(--rule)" opacity=".27"/></pattern><pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><path d="M18 0H0V18" fill="none" stroke="var(--rule)" stroke-width=".6" opacity=".6"/></pattern></defs>
@@ -535,7 +545,7 @@ def notebook(figures,login):
 {text(34,18,'END OF PAGE / NOT END OF WORK','mono muted',10)}
 {text(34,49,'Always a work in progress.','serif ink',26,extra='font-style="italic"')}
 <path d="M552 41H822" stroke="var(--rule)"/><path class="flow" d="M552 41H822"/>
-<g fill="var(--bg)" stroke="var(--muted)"><circle cx="552" cy="41" r="5"/><circle cx="687" cy="41" r="5"/><circle cx="822" cy="41" r="5"/></g><circle class="footer-signal" cx="574" cy="41" r="4.5" fill="var(--accent)"/>
+<g fill="var(--bg)" stroke="var(--muted)"><circle cx="552" cy="41" r="5"/><circle cx="687" cy="41" r="5"/><circle cx="822" cy="41" r="5"/></g><circle class="footer-signal" cx="552" cy="41" r="5" fill="var(--accent)"/>
 {text(552,62,'learn','mono muted',10,'middle')}{text(687,62,'build','mono muted',10,'middle')}{text(822,62,'refine','mono muted',10,'middle')}
 <path d="M32 75H848" stroke="var(--rule)"/>
 {text(34,94,'DATA REFRESH / EVERY 6 HOURS','mono muted',10)}{text(846,94,'PUBLIC DATA + AGGREGATE ACTIVITY / UTC','mono muted',10,'end')}
